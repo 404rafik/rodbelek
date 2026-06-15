@@ -1,0 +1,11 @@
+{
+  "interval_minutes": 5,
+  "sites": [
+    {
+      "name": "Example Site",
+      "url": "https://example.com",
+      "expected_status": 200,
+      "follow_redirects": true
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+# Config — contains real site URLs, keep private
+config.json
+
+# Runtime state
+state.json
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
