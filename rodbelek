@@ -15,12 +15,15 @@ from pathlib import Path
 import requests
 
 # ── Config ───────────────────────────────────────────────────────────
-HERE = Path(__file__).parent.resolve()
-CONFIG_PATH = HERE / "config.json"
-STATE_PATH = HERE / "state.json"
-LOG_PATH = HERE / "rodbelek.log"
+DEFAULT_DIR = "/home/ubuntu/rodbelek"
+RODBELEK_DIR = os.environ.get("RODBELEK_DIR", DEFAULT_DIR)
+CONFIG_PATH = Path(RODBELEK_DIR) / "config.json"
+STATE_PATH = Path(RODBELEK_DIR) / "state.json"
+LOG_PATH = Path(RODBELEK_DIR) / "rodbelek.log"
 
 CHECK_TIMEOUT = 12  # seconds per site
+DEFAULT_CONFIRM_DOWN = 2      # consecutive failures before alerting
+DEFAULT_SLOW_THRESHOLD = 5.0  # seconds
 USER_AGENT = "RodBelek/1.0 (+https://github.com/404rafik/rodbelek)"
 
 logging.basicConfig(
@@ -45,7 +48,7 @@ def load_state():
     if STATE_PATH.exists():
         with open(STATE_PATH) as f:
             return json.load(f)
-    return {"down": {}, "last_ran": None}
+    return {"down": {}, "failures": {}, "last_ran": None}
 
 
 def save_state(state):
@@ -54,9 +57,10 @@ def save_state(state):
 
 
 def check_site(name, url, expected_status=200, follow_redirects=True):
-    """Returns (ok: bool, detail: str)"""
+    """Returns (ok: bool, detail: str, elapsed_seconds: float)"""
     try:
         method = "HEAD" if follow_redirects else "GET"
+        start = time.monotonic()
         r = requests.request(
             method,
             url,
@@ -64,20 +68,26 @@ def check_site(name, url, expected_status=200, follow_redirects=True):
             headers={"User-Agent": USER_AGENT},
             allow_redirects=follow_redirects,
         )
+        elapsed = round(time.monotonic() - start, 2)
         if r.status_code == expected_status:
-            return True, f"HTTP {r.status_code}"
+            return True, f"HTTP {r.status_code}", elapsed
         else:
-            return False, f"Expected {expected_status}, got HTTP {r.status_code}"
+            return False, f"Expected {expected_status}, got HTTP {r.status_code}", elapsed
     except requests.ConnectionError:
-        return False, "Connection refused"
+        elapsed = round(time.monotonic() - start, 2) if 'start' in dir() else CHECK_TIMEOUT
+        return False, "Connection refused", elapsed
     except requests.Timeout:
-        return False, "Timed out"
+        elapsed = round(time.monotonic() - start, 2) if 'start' in dir() else CHECK_TIMEOUT
+        return False, "Timed out", elapsed
     except requests.TooManyRedirects:
-        return False, "Too many redirects"
+        elapsed = round(time.monotonic() - start, 2) if 'start' in dir() else CHECK_TIMEOUT
+        return False, "Too many redirects", elapsed
     except requests.exceptions.SSLError as e:
-        return False, f"SSL error: {e}"
+        elapsed = round(time.monotonic() - start, 2) if 'start' in dir() else CHECK_TIMEOUT
+        return False, f"SSL error: {e}", elapsed
     except Exception as e:
-        return False, f"Error: {e}"
+        elapsed = round(time.monotonic() - start, 2) if 'start' in dir() else CHECK_TIMEOUT
+        return False, f"Error: {e}", elapsed
 
 
 def fmt_now():
@@ -90,50 +100,81 @@ def main():
     config = load_config()
     state = load_state()
     sites = config.get("sites", [])
-    interval = config.get("interval_minutes", 5)
+
+    global_defaults = {
+        "confirm_down_count": config.get("confirm_down_count", DEFAULT_CONFIRM_DOWN),
+        "slow_threshold_seconds": config.get("slow_threshold_seconds", DEFAULT_SLOW_THRESHOLD),
+    }
 
     now_str = fmt_now()
     now_ts = int(time.time())
     messages = []
 
     previously_down = dict(state.get("down", {}))  # site -> {"since": str, "detail": str}
+    # Ensure failures tracker exists
+    if "failures" not in state:
+        state["failures"] = {}
 
     for site in sites:
         name = site["name"]
         url = site["url"]
         expected = site.get("expected_status", 200)
         follow = site.get("follow_redirects", True)
+        confirm_down = site.get("confirm_down_count", global_defaults["confirm_down_count"])
+        slow_threshold = site.get("slow_threshold_seconds", global_defaults["slow_threshold_seconds"])
 
-        ok, detail = check_site(name, url, expected, follow)
+        ok, detail, elapsed = check_site(name, url, expected, follow)
         was_down = name in previously_down
+        failures = state["failures"].get(name, 0)
+
+        # Build suffix for slow responses
+        slow_tag = ""
+        if elapsed > slow_threshold and elapsed < CHECK_TIMEOUT:
+            slow_tag = f" ⚠️ {elapsed:.1f}s"
 
         if ok:
+            if failures > 0:
+                state["failures"][name] = 0
+
             if was_down:
-                # Recovery!
+                # Recovery from confirmed down
                 since = previously_down[name].get("since", "unknown")
+                duration = now_ts - previously_down[name].get("since_ts", now_ts)
                 messages.append(
-                    f"🟢 *{name}* is back online — {detail}\n"
-                    f"   Was down since {since} (duration: ~{now_ts - previously_down[name].get('since_ts', now_ts)}s)"
+                    f"🟢 *{name}* is back online — {detail}{slow_tag}\n"
+                    f"   Was down since {since} (duration: ~{duration}s)"
                 )
-                log.info("RECOVERY  %s — %s", name, detail)
+                log.info("RECOVERY  %s — %s%s", name, detail, slow_tag)
                 del previously_down[name]
             else:
-                log.info("OK        %s — %s", name, detail)
+                log.info("OK        %s — %s%s", name, detail, slow_tag)
+
         else:
+            new_failures = failures + 1
+            state["failures"][name] = new_failures
+
+            detail_with_slow = detail + slow_tag
+
             if was_down:
-                # Still down — log only, don't re-alert
-                log.warning("STILL DOWN %s — %s", name, detail)
-                previously_down[name]["detail"] = detail
-            else:
-                # New outage
+                # Still confirmed down — log only, update detail
+                log.warning("STILL DOWN %s — %s (%d/%d)", name, detail_with_slow, new_failures, confirm_down)
+                previously_down[name]["detail"] = detail_with_slow
+
+            elif new_failures >= confirm_down:
+                # Confirmed down — alert
                 messages.append(
                     f"🔴 *{name} is DOWN*\n"
                     f"   URL: {url}\n"
-                    f"   Issue: {detail}\n"
+                    f"   Issue: {detail_with_slow}\n"
+                    f"   Failed {new_failures}/{confirm_down} checks\n"
                     f"   Detected: {now_str}"
                 )
-                log.error("DOWN      %s — %s", name, detail)
-                previously_down[name] = {"since": now_str, "since_ts": now_ts, "detail": detail}
+                log.error("DOWN      %s — %s (%d/%d)", name, detail_with_slow, new_failures, confirm_down)
+                previously_down[name] = {"since": now_str, "since_ts": now_ts, "detail": detail_with_slow}
+
+            else:
+                # Transient failure — log only, no alert
+                log.warning("TRANSIENT %s — %s (%d/%d)", name, detail_with_slow, new_failures, confirm_down)
 
     # Update state
     state["down"] = previously_down

@@ -1,11 +1,15 @@
 {
   "interval_minutes": 5,
+  "confirm_down_count": 2,
+  "slow_threshold_seconds": 5.0,
   "sites": [
     {
       "name": "Example Site",
       "url": "https://example.com",
       "expected_status": 200,
-      "follow_redirects": true
+      "follow_redirects": true,
+      "confirm_down_count": 2,
+      "slow_threshold_seconds": 5.0
     }
   ]
 }
