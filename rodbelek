@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+RodBelek — lightweight uptime watchdog.
+Silent by default; only speaks when a site goes down or recovers.
+"""
+
+import json
+import os
+import sys
+import time
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+# ── Config ───────────────────────────────────────────────────────────
+HERE = Path(__file__).parent.resolve()
+CONFIG_PATH = HERE / "config.json"
+STATE_PATH = HERE / "state.json"
+LOG_PATH = HERE / "rodbelek.log"
+
+CHECK_TIMEOUT = 12  # seconds per site
+USER_AGENT = "RodBelek/1.0 (+https://github.com/404rafik/rodbelek)"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_PATH),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
+log = logging.getLogger("rodbelek")
+
+
+# ── Helpers ──────────────────────────────────────────────────────────
+
+def load_config():
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def load_state():
+    if STATE_PATH.exists():
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    return {"down": {}, "last_ran": None}
+
+
+def save_state(state):
+    with open(STATE_PATH, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def check_site(name, url, expected_status=200, follow_redirects=True):
+    """Returns (ok: bool, detail: str)"""
+    try:
+        method = "HEAD" if follow_redirects else "GET"
+        r = requests.request(
+            method,
+            url,
+            timeout=CHECK_TIMEOUT,
+            headers={"User-Agent": USER_AGENT},
+            allow_redirects=follow_redirects,
+        )
+        if r.status_code == expected_status:
+            return True, f"HTTP {r.status_code}"
+        else:
+            return False, f"Expected {expected_status}, got HTTP {r.status_code}"
+    except requests.ConnectionError:
+        return False, "Connection refused"
+    except requests.Timeout:
+        return False, "Timed out"
+    except requests.TooManyRedirects:
+        return False, "Too many redirects"
+    except requests.exceptions.SSLError as e:
+        return False, f"SSL error: {e}"
+    except Exception as e:
+        return False, f"Error: {e}"
+
+
+def fmt_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ── Main ─────────────────────────────────────────────────────────────
+
+def main():
+    config = load_config()
+    state = load_state()
+    sites = config.get("sites", [])
+    interval = config.get("interval_minutes", 5)
+
+    now_str = fmt_now()
+    now_ts = int(time.time())
+    messages = []
+
+    previously_down = dict(state.get("down", {}))  # site -> {"since": str, "detail": str}
+
+    for site in sites:
+        name = site["name"]
+        url = site["url"]
+        expected = site.get("expected_status", 200)
+        follow = site.get("follow_redirects", True)
+
+        ok, detail = check_site(name, url, expected, follow)
+        was_down = name in previously_down
+
+        if ok:
+            if was_down:
+                # Recovery!
+                since = previously_down[name].get("since", "unknown")
+                messages.append(
+                    f"🟢 *{name}* is back online — {detail}\n"
+                    f"   Was down since {since} (duration: ~{now_ts - previously_down[name].get('since_ts', now_ts)}s)"
+                )
+                log.info("RECOVERY  %s — %s", name, detail)
+                del previously_down[name]
+            else:
+                log.info("OK        %s — %s", name, detail)
+        else:
+            if was_down:
+                # Still down — log only, don't re-alert
+                log.warning("STILL DOWN %s — %s", name, detail)
+                previously_down[name]["detail"] = detail
+            else:
+                # New outage
+                messages.append(
+                    f"🔴 *{name} is DOWN*\n"
+                    f"   URL: {url}\n"
+                    f"   Issue: {detail}\n"
+                    f"   Detected: {now_str}"
+                )
+                log.error("DOWN      %s — %s", name, detail)
+                previously_down[name] = {"since": now_str, "since_ts": now_ts, "detail": detail}
+
+    # Update state
+    state["down"] = previously_down
+    state["last_ran"] = now_str
+    state["last_ran_ts"] = now_ts
+    save_state(state)
+
+    # Output: if any messages, they get delivered (silent otherwise)
+    if messages:
+        header = f"⏱️ RodBelek — {now_str}\n\n"
+        print(header + "\n\n".join(messages))
+        return True
+    else:
+        return False
+
+
+if __name__ == "__main__":
+    try:
+        changed = main()
+        if not changed:
+            # For no_agent cron mode: empty stdout = silent
+            pass
+    except Exception as e:
+        print(f"💥 RodBelek crashed: {e}", file=sys.stderr)
+        log.exception("RodBelek crashed")
+        sys.exit(1)
