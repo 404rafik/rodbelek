@@ -8,9 +8,12 @@ import json
 import os
 import sys
 import time
+import ssl
+import socket
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
@@ -24,6 +27,7 @@ LOG_PATH = Path(RODBELEK_DIR) / "rodbelek.log"
 CHECK_TIMEOUT = 12  # seconds per site
 DEFAULT_CONFIRM_DOWN = 2      # consecutive failures before alerting
 DEFAULT_SLOW_THRESHOLD = 5.0  # seconds
+DEFAULT_SSL_WARN_DAYS = 14    # days before cert expiry to start warning
 USER_AGENT = "RodBelek/1.0 (+https://github.com/404rafik/rodbelek)"
 
 logging.basicConfig(
@@ -47,8 +51,13 @@ def load_config():
 def load_state():
     if STATE_PATH.exists():
         with open(STATE_PATH) as f:
-            return json.load(f)
-    return {"down": {}, "failures": {}, "last_ran": None}
+            state = json.load(f)
+    else:
+        state = {}
+    state.setdefault("down", {})
+    state.setdefault("failures", {})
+    state.setdefault("ssl_alerts", {})
+    return state
 
 
 def save_state(state):
@@ -90,6 +99,44 @@ def check_site(name, url, expected_status=200, follow_redirects=True):
         return False, f"Error: {e}", elapsed
 
 
+def extract_host(url):
+    """Extract hostname and port from a URL."""
+    parsed = urlparse(url)
+    host = parsed.hostname or url
+    port = parsed.port or 443
+    return host, port
+
+
+def check_ssl_expiry(host, port=443, timeout=10):
+    """Get SSL cert expiry for a host using only stdlib.
+
+    Returns (expiry_date_or_None, error_string_or_None).
+    """
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                cert = ssock.getpeercert()
+                if not cert:
+                    return None, "No certificate presented"
+                not_after = cert.get("notAfter")
+                if not not_after:
+                    return None, "Certificate has no notAfter field"
+                # Format example: 'Jul 11 23:59:59 2026 GMT'
+                expiry = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z")
+                # Make it timezone-aware (UTC)
+                expiry = expiry.replace(tzinfo=timezone.utc)
+                return expiry, None
+    except socket.timeout:
+        return None, "SSL connection timed out"
+    except ssl.SSLError as e:
+        return None, f"SSL error: {e}"
+    except OSError as e:
+        return None, f"Connection error: {e}"
+    except Exception as e:
+        return None, str(e)
+
+
 def fmt_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -104,6 +151,7 @@ def main():
     global_defaults = {
         "confirm_down_count": config.get("confirm_down_count", DEFAULT_CONFIRM_DOWN),
         "slow_threshold_seconds": config.get("slow_threshold_seconds", DEFAULT_SLOW_THRESHOLD),
+        "ssl_warn_days": config.get("ssl_warn_days", DEFAULT_SSL_WARN_DAYS),
     }
 
     now_str = fmt_now()
@@ -111,9 +159,6 @@ def main():
     messages = []
 
     previously_down = dict(state.get("down", {}))  # site -> {"since": str, "detail": str}
-    # Ensure failures tracker exists
-    if "failures" not in state:
-        state["failures"] = {}
 
     for site in sites:
         name = site["name"]
@@ -176,8 +221,68 @@ def main():
                 # Transient failure — log only, no alert
                 log.warning("TRANSIENT %s — %s (%d/%d)", name, detail_with_slow, new_failures, confirm_down)
 
+    # ── SSL expiry checks ────────────────────────────────────────────
+    previously_ssl_warned = set(state.get("ssl_alerts", {}).keys())
+    ssl_state = dict(state.get("ssl_alerts", {}))
+
+    for site in sites:
+        name = site["name"]
+        url = site["url"]
+        warn_days = site.get("ssl_warn_days", global_defaults["ssl_warn_days"])
+
+        # Only check HTTPS URLs
+        parsed = urlparse(url)
+        if parsed.scheme not in ("https",):
+            continue
+
+        host, port = extract_host(url)
+        expiry, error = check_ssl_expiry(host, port)
+
+        if error:
+            log.warning("SSL      %s — could not check: %s", name, error)
+            continue
+
+        days_left = (expiry - datetime.now(timezone.utc)).days
+        was_warned = name in previously_ssl_warned
+
+        if days_left <= 0:
+            # Expired — critical
+            if not was_warned or ssl_state.get(name, {}).get("status") != "expired":
+                messages.append(
+                    f"🚨 *{name} SSL certificate has EXPIRED*\n"
+                    f"   Host: {host}:{port}\n"
+                    f"   Expired: {expiry.strftime('%Y-%m-%d %H:%M UTC')} "
+                    f"({abs(days_left)} day{'s' if abs(days_left)!=1 else ''} ago)"
+                )
+                log.error("SSL EXPIRED %s — expired %s", name, expiry.isoformat())
+            ssl_state[name] = {"status": "expired", "expires_at": expiry.isoformat(), "days_left": days_left}
+
+        elif days_left <= warn_days:
+            # Warning window
+            if not was_warned or ssl_state.get(name, {}).get("status") in ("ok", "renewed"):
+                messages.append(
+                    f"⚠️ *{name} SSL cert expiring soon*\n"
+                    f"   Host: {host}:{port}\n"
+                    f"   Expires: {expiry.strftime('%Y-%m-%d %H:%M UTC')} "
+                    f"(in {days_left} day{'s' if days_left!=1 else ''})"
+                )
+                log.warning("SSL WARN  %s — expires %s (%d days)", name, expiry.isoformat(), days_left)
+            ssl_state[name] = {"status": "warning", "expires_at": expiry.isoformat(), "days_left": days_left}
+
+        else:
+            # Healthy — clear any previous warning
+            if was_warned:
+                messages.append(
+                    f"🟢 *{name} SSL cert renewed* — "
+                    f"expires {expiry.strftime('%Y-%m-%d %H:%M UTC')} "
+                    f"(in {days_left} days)"
+                )
+                log.info("SSL OK     %s — renewed, expires %s (%d days)", name, expiry.isoformat(), days_left)
+            ssl_state.pop(name, None)
+
     # Update state
     state["down"] = previously_down
+    state["ssl_alerts"] = ssl_state
     state["last_ran"] = now_str
     state["last_ran_ts"] = now_ts
     save_state(state)
